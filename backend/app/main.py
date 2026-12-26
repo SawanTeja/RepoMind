@@ -1,0 +1,74 @@
+"""FastAPI application factory and global middleware/error handlers."""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api.health import router as health_router
+from app.core.config import get_settings
+from app.core.exceptions import RepoMindError
+from app.core.logging import configure_logging
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Handle application startup and shutdown lifecycle."""
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    logger.info(
+        "Starting %s (env=%s, llm_provider=%s)",
+        settings.app_name,
+        settings.app_env,
+        settings.llm_provider,
+    )
+    yield
+    logger.info("Shutting down %s", settings.app_name)
+
+
+def create_app() -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    settings = get_settings()
+    configure_logging(settings.log_level)
+
+    application = FastAPI(
+        title=settings.app_name,
+        version="0.1.0",
+        description="AI-Powered Codebase Assistant & Study Tool using RAG and LangGraph",
+        lifespan=lifespan,
+    )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @application.exception_handler(RepoMindError)
+    async def handle_repomind_error(_request: Request, exc: RepoMindError) -> JSONResponse:
+        logger.warning("Application error [%s]: %s", exc.error_code, exc.message)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.error_code, "detail": exc.message},
+        )
+
+    @application.exception_handler(Exception)
+    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled server exception: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"error": "internal_error", "detail": "An unexpected internal error occurred."},
+        )
+
+    application.include_router(health_router)
+    return application
+
+
+app = create_app()
