@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.health import router as health_router
 from app.api.repositories import router as repositories_router
+from app.api.retrieval import router as retrieval_router
 from app.core.config import get_settings
 from app.core.exceptions import RepoMindError
 from app.core.logging import configure_logging
@@ -76,6 +77,7 @@ def create_app() -> FastAPI:
 
     application.include_router(health_router)
     application.include_router(repositories_router)
+    application.include_router(retrieval_router)
     return application
 
 
