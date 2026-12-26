@@ -7,16 +7,23 @@ from typing import Any, Literal
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.db.models import Repository, StudyArtifact
+from app.core.exceptions import NotFoundError, ValidationError
+from app.db.models import Flashcard, Quiz, Repository, StudyArtifact, utcnow
 from app.llm import BaseLLMProvider, create_llm_provider
 from app.retrieval import HybridRetriever, get_hybrid_retriever
 from app.study.context_builder import EvidenceChunk, StudyContextBuilder, ensure_repo_indexed
 from app.study.prompts import (
     ArchitectureOutput,
     CodeExplanationOutput,
+    FlashcardGenerationOutput,
+    InterviewGenerationOutput,
+    QuizGenerationOutput,
     StudyCitationRef,
     build_architecture_messages,
     build_code_explanation_messages,
+    build_flashcard_messages,
+    build_interview_messages,
+    build_quiz_messages,
 )
 
 logger = logging.getLogger(__name__)
@@ -271,3 +278,283 @@ class StudyService:
         db.refresh(artifact)
         logger.info("Generated %s for %s (%s)", artifact_type, repo.name, target_key)
         return artifact, False
+
+    def generate_quiz(
+        self,
+        db: Session,
+        repo: Repository,
+        *,
+        topic: str | None = None,
+        file_path: str | None = None,
+        difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate",
+        num_questions: int = 5,
+    ) -> Quiz:
+        """Generate and persist a repository-grounded multiple-choice quiz."""
+        bundle = self.context_builder.build_topic_context(
+            db, repo, topic=topic, file_path=file_path, max_chunks=12
+        )
+        messages = build_quiz_messages(
+            bundle,
+            difficulty=difficulty,
+            num_questions=num_questions,
+            topic=topic or file_path,
+        )
+        output = self.llm.generate_structured(
+            messages, QuizGenerationOutput, temperature=0.3, retries=1
+        )
+
+        questions_payload: list[dict[str, Any]] = []
+        for idx, q in enumerate(output.questions[:num_questions], start=1):
+            cites = verify_study_citations(q.citations, bundle.evidence_chunks)
+            questions_payload.append(
+                {
+                    "id": f"q{idx}",
+                    "question": q.question,
+                    "options": list(q.options),
+                    "correct_index": q.correct_index,
+                    "explanation": q.explanation,
+                    "citations": cites,
+                }
+            )
+
+        quiz = Quiz(
+            id=uuid.uuid4(),
+            repository_id=repo.id,
+            title=output.title or f"{repo.name} Quiz",
+            topic=(topic or file_path or "").strip() or None,
+            difficulty=difficulty,
+            commit_sha=bundle.commit_sha,
+            questions=questions_payload,
+            last_attempt=None,
+        )
+        db.add(quiz)
+        db.commit()
+        db.refresh(quiz)
+        logger.info(
+            "Generated quiz '%s' (%d questions, difficulty=%s) for %s",
+            quiz.title,
+            len(questions_payload),
+            difficulty,
+            repo.name,
+        )
+        return quiz
+
+    @staticmethod
+    def list_quizzes(db: Session, repository_id: uuid.UUID) -> list[Quiz]:
+        return list(
+            db.scalars(
+                select(Quiz)
+                .where(Quiz.repository_id == repository_id)
+                .order_by(desc(Quiz.created_at))
+            )
+        )
+
+    @staticmethod
+    def submit_quiz(
+        db: Session,
+        quiz_id: uuid.UUID,
+        answers: dict[str, int],
+    ) -> tuple[Quiz, dict[str, Any]]:
+        """Grade user quiz answers, persist last_attempt, and return per-question feedback."""
+        quiz = db.get(Quiz, quiz_id)
+        if quiz is None:
+            raise NotFoundError(f"Quiz '{quiz_id}' not found.")
+
+        questions = quiz.questions or []
+        if not questions:
+            raise ValidationError("Quiz contains no questions to grade.")
+
+        results: list[dict[str, Any]] = []
+        correct_count = 0
+        for q in questions:
+            qid = str(q["id"])
+            correct_idx = int(q["correct_index"])
+            selected_idx = answers.get(qid)
+            is_correct = selected_idx is not None and int(selected_idx) == correct_idx
+            if is_correct:
+                correct_count += 1
+            results.append(
+                {
+                    "question_id": qid,
+                    "selected_index": selected_idx,
+                    "correct_index": correct_idx,
+                    "is_correct": is_correct,
+                    "explanation": q.get("explanation", ""),
+                    "citations": q.get("citations", []),
+                }
+            )
+
+        total = len(questions)
+        percentage = round((correct_count / total) * 100.0, 1) if total > 0 else 0.0
+        attempt = {
+            "answers": {str(k): int(v) for k, v in answers.items()},
+            "score": correct_count,
+            "total": total,
+            "percentage": percentage,
+            "submitted_at": utcnow().isoformat(),
+            "results": results,
+        }
+        quiz.last_attempt = attempt
+        db.commit()
+        db.refresh(quiz)
+        return quiz, attempt
+
+    def generate_flashcards(
+        self,
+        db: Session,
+        repo: Repository,
+        *,
+        topic: str | None = None,
+        file_path: str | None = None,
+        count: int = 8,
+    ) -> list[Flashcard]:
+        """Generate and persist revision flashcards grounded in repository code."""
+        bundle = self.context_builder.build_topic_context(
+            db, repo, topic=topic, file_path=file_path, max_chunks=12
+        )
+        messages = build_flashcard_messages(
+            bundle, count=count, topic=topic or file_path
+        )
+        output = self.llm.generate_structured(
+            messages, FlashcardGenerationOutput, temperature=0.3, retries=1
+        )
+
+        topic_value = (topic or file_path or "").strip() or None
+        created: list[Flashcard] = []
+        for item in output.cards[:count]:
+            cites = verify_study_citations(item.citations, bundle.evidence_chunks)
+            card = Flashcard(
+                id=uuid.uuid4(),
+                repository_id=repo.id,
+                topic=topic_value,
+                front=item.front.strip(),
+                back=item.back.strip(),
+                citations=cites,
+                status="new",
+                commit_sha=bundle.commit_sha,
+            )
+            db.add(card)
+            created.append(card)
+
+        db.commit()
+        for card in created:
+            db.refresh(card)
+        logger.info("Generated %d flashcards for %s", len(created), repo.name)
+        return created
+
+    @staticmethod
+    def list_flashcards(
+        db: Session,
+        repository_id: uuid.UUID,
+        *,
+        status: Literal["new", "learning", "mastered"] | None = None,
+    ) -> list[Flashcard]:
+        stmt = (
+            select(Flashcard)
+            .where(Flashcard.repository_id == repository_id)
+            .order_by(desc(Flashcard.created_at))
+        )
+        if status is not None:
+            stmt = stmt.where(Flashcard.status == status)
+        return list(db.scalars(stmt))
+
+    @staticmethod
+    def update_flashcard_status(
+        db: Session,
+        card_id: uuid.UUID,
+        status: Literal["new", "learning", "mastered"],
+    ) -> Flashcard:
+        card = db.get(Flashcard, card_id)
+        if card is None:
+            raise NotFoundError(f"Flashcard '{card_id}' not found.")
+        card.status = status
+        card.updated_at = utcnow()
+        db.commit()
+        db.refresh(card)
+        return card
+
+    @staticmethod
+    def delete_flashcard(db: Session, card_id: uuid.UUID) -> None:
+        card = db.get(Flashcard, card_id)
+        if card is None:
+            raise NotFoundError(f"Flashcard '{card_id}' not found.")
+        db.delete(card)
+        db.commit()
+
+    def generate_interview_questions(
+        self,
+        db: Session,
+        repo: Repository,
+        *,
+        topic: str | None = None,
+        file_path: str | None = None,
+        count: int = 6,
+    ) -> StudyArtifact:
+        """Generate project-specific technical interview questions grounded in actual code."""
+        bundle = self.context_builder.build_topic_context(
+            db, repo, topic=topic, file_path=file_path, max_chunks=14
+        )
+        messages = build_interview_messages(
+            bundle, count=count, topic=topic or file_path
+        )
+        output = self.llm.generate_structured(
+            messages, InterviewGenerationOutput, temperature=0.3, retries=1
+        )
+
+        questions_payload: list[dict[str, Any]] = []
+        for idx, q in enumerate(output.questions[:count], start=1):
+            cites = verify_study_citations(q.citations, bundle.evidence_chunks)
+            questions_payload.append(
+                {
+                    "id": f"iq{idx}",
+                    "category": q.category,
+                    "difficulty": q.difficulty,
+                    "question": q.question,
+                    "why_it_matters": q.why_it_matters,
+                    "talking_points": list(q.talking_points),
+                    "follow_up_questions": list(q.follow_up_questions),
+                    "citations": cites,
+                }
+            )
+
+        target_key = (topic or file_path or "repo").strip() or "repo"
+        artifact = StudyArtifact(
+            id=uuid.uuid4(),
+            repository_id=repo.id,
+            artifact_type="interview_questions",
+            target_key=target_key,
+            commit_sha=bundle.commit_sha,
+            title=output.title or f"{repo.name} — Technical Interview Prep",
+            content={
+                "topic": (topic or file_path or "").strip() or None,
+                "questions": questions_payload,
+            },
+        )
+        db.add(artifact)
+        db.commit()
+        db.refresh(artifact)
+        logger.info(
+            "Generated %d interview questions for %s (target=%s)",
+            len(questions_payload),
+            repo.name,
+            target_key,
+        )
+        return artifact
+
+    @staticmethod
+    def list_interview_sets(db: Session, repository_id: uuid.UUID) -> list[StudyArtifact]:
+        return list(
+            db.scalars(
+                select(StudyArtifact)
+                .where(
+                    StudyArtifact.repository_id == repository_id,
+                    StudyArtifact.artifact_type == "interview_questions",
+                )
+                .order_by(desc(StudyArtifact.created_at))
+            )
+        )
+
+
+def get_study_service() -> StudyService:
+    """FastAPI dependency returning a configured StudyService."""
+    return StudyService()
