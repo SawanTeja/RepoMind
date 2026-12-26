@@ -114,6 +114,7 @@ class CheckpointerManager:
         self._pool = ConnectionPool(
             conninfo=cfg.psycopg_database_url,
             max_size=10,
+            open=True,
             kwargs={"autocommit": True, "prepare_threshold": 0},
         )
         self._saver = PostgresSaver(self._pool)
