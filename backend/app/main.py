@@ -12,6 +12,7 @@ from app.api.health import router as health_router
 from app.core.config import get_settings
 from app.core.exceptions import RepoMindError
 from app.core.logging import configure_logging
+from app.db.qdrant import ensure_qdrant_collection
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         settings.app_env,
         settings.llm_provider,
     )
+    if settings.app_env != "test":
+        try:
+            ensure_qdrant_collection(settings=settings)
+        except Exception as exc:
+            logger.warning("Qdrant collection bootstrap skipped during startup: %s", exc)
     yield
     logger.info("Shutting down %s", settings.app_name)
 

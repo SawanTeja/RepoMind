@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.core.config import Settings, get_settings
+from app.db.qdrant import check_qdrant_health
+from app.db.session import check_postgres_health
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -26,13 +28,13 @@ class HealthResponse(BaseModel):
 
 
 def check_postgres() -> DependencyStatus:
-    """Placeholder probe; replaced by DB session check in db/session.py."""
-    return DependencyStatus(status="error", detail="Database layer not yet wired")
+    ok, detail = check_postgres_health()
+    return DependencyStatus(status="ok" if ok else "error", detail=detail)
 
 
 def check_qdrant() -> DependencyStatus:
-    """Placeholder probe; replaced by Qdrant probe in db/qdrant.py."""
-    return DependencyStatus(status="error", detail="Qdrant layer not yet wired")
+    ok, detail = check_qdrant_health()
+    return DependencyStatus(status="ok" if ok else "error", detail=detail)
 
 
 @router.get("/health", response_model=HealthResponse)
