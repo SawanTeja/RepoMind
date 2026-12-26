@@ -13,6 +13,7 @@ from app.api.chat import router as chat_router
 from app.api.health import router as health_router
 from app.api.repositories import router as repositories_router
 from app.api.retrieval import router as retrieval_router
+from app.api.study import router as study_router
 from app.core.config import get_settings
 from app.core.exceptions import RepoMindError
 from app.core.logging import configure_logging
@@ -86,6 +87,7 @@ def create_app() -> FastAPI:
     application.include_router(repositories_router)
     application.include_router(retrieval_router)
     application.include_router(chat_router)
+    application.include_router(study_router)
     return application
 
 
