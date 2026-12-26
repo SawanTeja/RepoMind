@@ -8,6 +8,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.graph import checkpointer_manager
+from app.api.chat import router as chat_router
 from app.api.health import router as health_router
 from app.api.repositories import router as repositories_router
 from app.api.retrieval import router as retrieval_router
@@ -35,7 +37,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             ensure_qdrant_collection(settings=settings)
         except Exception as exc:
             logger.warning("Qdrant collection bootstrap skipped during startup: %s", exc)
+        try:
+            checkpointer_manager.initialize(settings=settings)
+        except Exception as exc:
+            logger.warning("LangGraph PostgresSaver bootstrap skipped during startup: %s", exc)
     yield
+    checkpointer_manager.close()
     logger.info("Shutting down %s", settings.app_name)
 
 
@@ -78,6 +85,7 @@ def create_app() -> FastAPI:
     application.include_router(health_router)
     application.include_router(repositories_router)
     application.include_router(retrieval_router)
+    application.include_router(chat_router)
     return application
 
 
